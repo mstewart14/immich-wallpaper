@@ -68,8 +68,9 @@ sudo apt install ./immich-wallpaper_<version>_all.deb
 (or build it yourself — see `packaging/debian/build.sh`)
 
 This pulls in `python3-pystray`, `python3-pil`, `python3-gi`,
-`gir1.2-ayatanaappindicator3-0.1`, and `x11-xserver-utils` (for `xrandr`,
-needed on XFCE) automatically, installs the app under
+`gir1.2-ayatanaappindicator3-0.1`, `x11-xserver-utils` (for `xrandr`,
+needed on XFCE) and `x11-utils` (for `xprop`, which finds the taskbar so
+captions stay clear of it) automatically, installs the app under
 `/usr/share/immich-wallpaper/`, and registers `/etc/xdg/autostart` so the
 tray icon starts on login for any user.
 
@@ -91,7 +92,7 @@ Needs Python 3.8+, Pillow, pystray, PyGObject with GTK 3, an AppIndicator
 provider, and `xrandr` (on every desktop but KDE). On Debian/Ubuntu:
 
 ```
-sudo apt install python3-pystray python3-pil python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 x11-xserver-utils
+sudo apt install python3-pystray python3-pil python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 x11-xserver-utils x11-utils
 python3 tray_app.py
 ```
 

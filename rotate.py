@@ -146,20 +146,22 @@ def navigate(direction: int) -> bool:
     Returns True if the wallpaper moved, False if there was nowhere to go
     or the target image is no longer on disk.
     """
-    state = settings.load_state()
-    history = state.get("history") or []
-    if not history:
-        return False
-    position = state.get("position", len(history) - 1)
-    new_position = position + direction
-    if new_position < 0 or new_position >= len(history):
-        return False
-    entry = history[new_position]
-    if not all(Path(path).exists() for path in settings.entry_files(entry)):
-        return False
-    entry["wallpaper_applied"] = apply_entry(entry)
-    state["position"] = new_position
-    settings.save_state(state)
+    with settings.state_lock():
+        state = settings.load_state()
+        history = state.get("history") or []
+        if not history:
+            return False
+        position = state.get("position", len(history) - 1)
+        new_position = position + direction
+        if new_position < 0 or new_position >= len(history):
+            return False
+        entry = history[new_position]
+        if not all(Path(path).exists()
+                   for path in settings.entry_files(entry)):
+            return False
+        entry["wallpaper_applied"] = apply_entry(entry)
+        state["position"] = new_position
+        settings.save_state(state)
     return True
 
 
@@ -385,28 +387,37 @@ def _compose_single(
     -- and also puts the taskbar insets, measured in real screen pixels, in
     the same coordinate space as what's drawn here.
 
-    Returns None if the photo can't be decoded (e.g. HEIC without a Pillow
-    plugin), so the caller can fall back to the original file.
+    Returns None if Pillow can't read the photo's format at all (e.g. HEIC
+    without a Pillow plugin, or Pillow not installed), so the caller can
+    fall back to the original file and let the desktop decode it.
+
+    Any other decoding failure raises. A photo Pillow recognises but
+    refuses -- a decompression bomb, corrupt or truncated data -- must not
+    be handed to the desktop's own image decoder instead; the rotation
+    fails and records why.
     """
     try:
-        canvas = compose.load_oriented(data)
-        if screen_size:
-            canvas = compose.letterbox_single(canvas, *screen_size)
-        if insets is None:
-            insets = desktops.screen_insets(screen_size)
-        if show_info:
-            _draw_photo_caption(canvas, config, asset, 0, canvas.width,
-                                "left", insets)
-        if show_date:
-            compose.draw_date_overlay(
-                canvas, extra_x=insets["left"], extra_top=insets["top"])
-    except Exception as error:  # noqa: BLE001
-        # The bytes come from a remote server and image decoders can fail in
-        # many ways (bad data, missing plugin, oversized image, ...). Any
-        # failure just means "use the original file instead".
-        logger.warning("Could not decode %s (%s); using the original file "
-                       "instead", asset.get("originalFileName"), error)
+        from PIL import UnidentifiedImageError
+    except ImportError:
+        logger.warning("Pillow is not installed; using the original file "
+                       "of %s", asset.get("originalFileName"))
         return None
+    try:
+        canvas = compose.load_oriented(data)
+    except UnidentifiedImageError:
+        logger.warning("Unsupported image format in %s; using the original "
+                       "file instead", asset.get("originalFileName"))
+        return None
+    if screen_size:
+        canvas = compose.letterbox_single(canvas, *screen_size)
+    if insets is None:
+        insets = desktops.screen_insets(screen_size)
+    if show_info:
+        _draw_photo_caption(canvas, config, asset, 0, canvas.width,
+                            "left", insets)
+    if show_date:
+        compose.draw_date_overlay(
+            canvas, extra_x=insets["left"], extra_top=insets["top"])
     return canvas
 
 
@@ -704,6 +715,13 @@ def build_multi_entry(
     return entry
 
 
+def _delete_entry_files(entry: dict[str, Any]) -> None:
+    """Remove every image file a history entry owns, ignoring failures."""
+    for path in settings.entry_files(entry):
+        with contextlib.suppress(OSError):
+            Path(path).unlink()
+
+
 def append_history(
     state: dict[str, Any], entry: dict[str, Any], keep_count: int,
 ) -> bool:
@@ -730,10 +748,7 @@ def append_history(
 
     history.append(entry)
     while len(history) > keep_count and history[0]["path"] != displayed_path:
-        oldest = history.pop(0)
-        for old_file in settings.entry_files(oldest):
-            with contextlib.suppress(OSError):
-                Path(old_file).unlink()
+        _delete_entry_files(history.pop(0))
 
     if was_live:
         position = len(history) - 1
@@ -771,9 +786,7 @@ def _screen_options(config: dict) -> tuple[int, str]:
     return max_photos, mode if mode in MULTI_MONITOR_MODES else "same"
 
 
-def _build_rotation_entry(
-    config: dict, state: dict[str, Any],
-) -> dict[str, Any] | None:
+def _build_rotation_entry(config: dict) -> dict[str, Any] | None:
     """Fetch photos and build this rotation's history entry.
 
     With one monitor (or a desktop that can't set monitors individually)
@@ -795,7 +808,7 @@ def _build_rotation_entry(
         if not targets:
             wanted = ", ".join(_config_value(config, "monitors"))
             _record_failure(
-                state, "None of the selected monitors is connected "
+                "None of the selected monitors is connected "
                 f"(looking for: {wanted}).")
             return None
 
@@ -816,17 +829,15 @@ def _build_rotation_entry(
         body = (error.read().decode(errors="replace")[:200]
                 or str(error.reason))
         _record_failure(
-            state, f"Immich request failed: HTTP {error.code} {body}",
+            f"Immich request failed: HTTP {error.code} {body}",
             details=_http_error_details(error))
         return None
     except urllib.error.URLError as error:
-        _record_failure(
-            state, f"Could not reach Immich server: {error.reason}")
+        _record_failure(f"Could not reach Immich server: {error.reason}")
         return None
 
     if not assets:
         _record_failure(
-            state,
             "No matching image assets returned (check album/person filters).")
         return None
 
@@ -841,8 +852,7 @@ def _build_rotation_entry(
         # show rather than crashing the periodic run.
         details = (_http_error_details(error)
                    if isinstance(error, urllib.error.HTTPError) else None)
-        _record_failure(
-            state, f"Download/compose failed: {error}", details=details)
+        _record_failure(f"Download/compose failed: {error}", details=details)
         return None
 
 
@@ -902,20 +912,21 @@ def _http_error_details(error: urllib.error.HTTPError) -> str:
             f"response headers: {headers}")
 
 
-def _record_failure(
-    state: dict[str, Any], message: str, details: str | None = None,
-) -> None:
+def _record_failure(message: str, details: str | None = None) -> None:
     """Log `message` and persist it as the last error (shown by the tray).
 
     `details` is written to the log only: it can be long, and the state's
-    message is what the tray shows.
+    message is what the tray shows. The state is re-read under the lock,
+    so a pause or navigation made during the rotation is kept.
     """
     logger.error("%s", message)
     if details:
         logger.error("  details: %s", details)
-    state["last_error"] = message
-    state["last_error_at"] = time.time()
-    settings.save_state(state)
+    with settings.state_lock():
+        state = settings.load_state()
+        state["last_error"] = message
+        state["last_error_at"] = time.time()
+        settings.save_state(state)
 
 
 def _run_control_command(args: list[str]) -> bool:
@@ -941,6 +952,69 @@ def _run_control_command(args: list[str]) -> bool:
     return True
 
 
+def _claim_rotation(config: dict, force: bool) -> bool:
+    """Whether a rotation should run now; if so, mark it as started.
+
+    Checked and recorded under the state lock, so two callers can't both
+    find the same rotation due. Not due, or paused, is a quiet no-op: the
+    tray calls this program every poll.
+    """
+    interval_minutes = int(
+        config.get("interval_minutes",
+                   settings.DEFAULT_CONFIG["interval_minutes"]))
+    interval_seconds = max(MIN_INTERVAL_SECONDS, interval_minutes * 60)
+    with settings.state_lock():
+        state = settings.load_state()
+        if not force:
+            if state.get("paused"):
+                return False
+            if time.time() - state.get("last_run", 0) < interval_seconds:
+                return False
+        state["last_run"] = time.time()
+        settings.save_state(state)
+    return True
+
+
+def _store_rotation(config: dict, entry: dict[str, Any], force: bool) -> None:
+    """Add a finished rotation to the history and apply it if appropriate.
+
+    Building the entry (downloads, drawing) happens outside the state lock,
+    so the tray stays responsive meanwhile. This step re-reads the state
+    under the lock, so whatever changed in the meantime -- a pause, a step
+    back, another rotation -- is respected rather than overwritten.
+    """
+    keep_count = max(
+        MIN_KEEP_COUNT,
+        int(config.get("keep_count", settings.DEFAULT_CONFIG["keep_count"])))
+    image_name = Path(entry["path"]).name
+    with settings.state_lock():
+        state = settings.load_state()
+        if state.get("paused") and not force:
+            # Paused while this rotation was downloading: honour the pause.
+            _delete_entry_files(entry)
+            logger.info("Paused during the rotation; discarded %s",
+                        image_name)
+            return
+        was_live = append_history(state, entry, keep_count)
+        if was_live or force:
+            entry["wallpaper_applied"] = apply_entry(entry)
+            if not was_live:
+                # --once always jumps to the new live edge.
+                state["position"] = len(state["history"]) - 1
+            outcome = ("applied" if entry["wallpaper_applied"]
+                       else "NOT applied")
+            logger.info("Stored %s (%s, %d KB); wallpaper %s", image_name,
+                        entry["kind"], entry["size_bytes"] // 1024, outcome)
+        else:
+            logger.info("Stored %s (%s) in the background (you've "
+                        "navigated back in history, so it wasn't applied "
+                        "to the desktop)", image_name, entry["kind"])
+        state["last_error"] = None
+        state["last_error_at"] = None
+        state["last_success"] = time.time()
+        settings.save_state(state)
+
+
 def main() -> None:
     """Command-line entry point: run a control command or one rotation."""
     _configure_logging()
@@ -950,47 +1024,11 @@ def main() -> None:
 
     force = "--once" in args
     config = load_required_config()
-    state = settings.load_state()
-
-    if state.get("paused") and not force:
-        return  # quiet no-op while paused
-
-    interval_minutes = int(
-        config.get("interval_minutes",
-                   settings.DEFAULT_CONFIG["interval_minutes"]))
-    interval_seconds = max(MIN_INTERVAL_SECONDS, interval_minutes * 60)
-    seconds_since_last_run = time.time() - state.get("last_run", 0)
-    if not force and seconds_since_last_run < interval_seconds:
-        return  # not due yet -- quiet no-op, caller polls often
-
-    state["last_run"] = time.time()
-    entry = _build_rotation_entry(config, state)
-    if entry is None:
+    if not _claim_rotation(config, force):
         return
-
-    keep_count = max(
-        MIN_KEEP_COUNT,
-        int(config.get("keep_count", settings.DEFAULT_CONFIG["keep_count"])))
-    was_live = append_history(state, entry, keep_count)
-    image_name = Path(entry["path"]).name
-
-    if was_live or force:
-        entry["wallpaper_applied"] = apply_entry(entry)
-        if was_live is False:
-            # --once always jumps to the new live edge.
-            state["position"] = len(state["history"]) - 1
-        outcome = "applied" if entry["wallpaper_applied"] else "NOT applied"
-        logger.info("Stored %s (%s, %d KB); wallpaper %s", image_name,
-                    entry["kind"], entry["size_bytes"] // 1024, outcome)
-    else:
-        logger.info("Stored %s (%s) in the background (you've navigated "
-                    "back in history, so it wasn't applied to the desktop)",
-                    image_name, entry["kind"])
-
-    state["last_error"] = None
-    state["last_error_at"] = None
-    state["last_success"] = time.time()
-    settings.save_state(state)
+    entry = _build_rotation_entry(config)
+    if entry is not None:
+        _store_rotation(config, entry, force)
 
 
 if __name__ == "__main__":

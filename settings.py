@@ -9,8 +9,13 @@ import contextlib
 import copy
 import json
 import os
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import IO, Any
+
+if sys.platform != "win32":
+    import fcntl
 
 APP_NAME = "immich-wallpaper"
 CONFIG_DIR = Path.home() / ".config" / APP_NAME
@@ -18,6 +23,8 @@ CONFIG_PATH = CONFIG_DIR / "config.json"
 CACHE_DIR = Path.home() / ".cache" / APP_NAME
 IMAGES_DIR = CACHE_DIR / "images"
 STATE_PATH = CACHE_DIR / "state.json"
+# Held while state.json is read, changed and written; see state_lock().
+STATE_LOCK_PATH = CACHE_DIR / "state.lock"
 LOG_PATH = CACHE_DIR / "rotate.log"
 # Random access token of the running settings page; see config_ui.py.
 UI_TOKEN_PATH = CACHE_DIR / "ui-token"
@@ -135,6 +142,34 @@ DEFAULT_STATE: dict[str, Any] = {
 }
 
 
+@contextlib.contextmanager
+def state_lock() -> Iterator[None]:
+    """Hold the rotation-state lock for the duration of a `with` block.
+
+    Several processes and threads change the state: the tray (back,
+    forward, pause), rotations it starts, and the settings window's
+    "apply now" rotation. Each of them loads state.json, changes it and
+    writes it back, so without a lock one writer silently undoes another
+    (a pause pressed mid-rotation was lost, and two rotations at once left
+    an image file that no history entry owned).
+
+    Hold it around every load-change-save of the state, and never for
+    slow work such as downloads. It is an exclusive flock(), so it is not
+    re-entrant: taking it again in the same thread blocks forever. On
+    Windows, which has no flock(), it does nothing.
+    """
+    ensure_private_dir(CACHE_DIR)
+    descriptor = os.open(
+        STATE_LOCK_PATH, os.O_RDWR | os.O_CREAT, PRIVATE_FILE_MODE)
+    try:
+        if sys.platform != "win32":
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        # Closing the descriptor releases the lock.
+        os.close(descriptor)
+
+
 def load_state() -> dict[str, Any]:
     """Load the persisted rotation state.
 
@@ -157,9 +192,10 @@ def save_state(state: dict[str, Any]) -> None:
 
 def set_paused(paused: bool) -> dict[str, Any]:
     """Pause or resume rotation and return the updated state."""
-    state = load_state()
-    state["paused"] = paused
-    save_state(state)
+    with state_lock():
+        state = load_state()
+        state["paused"] = paused
+        save_state(state)
     return state
 
 

@@ -207,20 +207,44 @@ class DecodingUntrustedImagesTests(unittest.TestCase):
         with self.assertRaises(Exception):  # noqa: B017 (warning/error)
             compose.load_oriented(self.bomb())
 
-    def test_a_bomb_falls_back_to_the_original_file(self):
-        self.assertIsNone(rotate._compose_single(
-            self.bomb(), {}, {"originalFileName": "b.png"}, (1920, 1080),
-            False, False))
+    def test_a_bomb_is_never_handed_to_the_desktop(self):
+        # Falling back to the original file would just make the desktop's
+        # own decoder expand it instead.
+        from PIL import Image
+        with self.assertRaises((Image.DecompressionBombWarning,
+                                Image.DecompressionBombError)):
+            rotate._compose_single(
+                self.bomb(), {}, {"originalFileName": "b.png"},
+                (1920, 1080), False, False)
 
-    def test_any_decoder_failure_falls_back(self):
-        for error in (ValueError("v"), OSError("o"), ZeroDivisionError(),
-                      RecursionError(), MemoryError()):
+    def test_an_unknown_format_falls_back_to_the_original_file(self):
+        # What a HEIC photo looks like to Pillow without a HEIF plugin.
+        self.assertIsNone(rotate._compose_single(
+            b"\x00\x00\x00\x18ftypheic not an image Pillow can read", {},
+            {"originalFileName": "f.heic"}, (100, 100), False, False))
+
+    def test_other_decoder_failures_fail_the_rotation(self):
+        for error in (ValueError("v"), OSError("truncated"),
+                      ZeroDivisionError(), MemoryError()):
             with self.subTest(error=type(error).__name__), \
                     mock.patch.object(compose, "load_oriented",
-                                      side_effect=error):
-                self.assertIsNone(rotate._compose_single(
+                                      side_effect=error), \
+                    self.assertRaises(type(error)):
+                rotate._compose_single(
                     b"x", {}, {"originalFileName": "f.jpg"}, (100, 100),
-                    False, False))
+                    False, False)
+
+    def test_a_bomb_from_the_server_saves_nothing(self):
+        settings.ensure_private_dir(settings.IMAGES_DIR)
+        before = set(settings.IMAGES_DIR.iterdir())
+        bomb = self.bomb()
+        with mock.patch.object(rotate, "download_asset_bytes",
+                               return_value=(bomb, "image/png")), \
+                self.assertRaises(Exception):  # noqa: B017 (warning/error)
+            rotate.build_wallpaper_entry(
+                {"immich_url": "http://x"},
+                [{"id": "b", "originalFileName": "b.png"}], (1920, 1080))
+        self.assertEqual(set(settings.IMAGES_DIR.iterdir()), before)
 
     def test_ordinary_photos_still_decode(self):
         from PIL import Image
