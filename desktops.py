@@ -13,53 +13,53 @@ import os
 import re
 import subprocess
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 FALLBACK_DPI = 96.0
-XRANDR_TIMEOUT_SECONDS = 5
+# Longest any desktop tool (xrandr, xprop, dbus-send, xfconf-query, ...) may
+# run. They answer in well under a second; one that hangs must not stall a
+# rotation, or the tray polling it, indefinitely.
+COMMAND_TIMEOUT_SECONDS = 15
+# Return codes reported for a tool that could not run, following timeout(1)
+# and the shell.
+TIMED_OUT_RETURNCODE = 124
+NOT_RUN_RETURNCODE = 127
 # A detected panel wider than this fraction of the screen is assumed to be
 # a bad measurement (e.g. a multi-monitor work area) and ignored.
 MAX_INSET_FRACTION = 0.4
+# Screen-edge insets meaning "nothing to keep clear of". Treat as read-only.
+NO_INSETS = {"left": 0, "top": 0, "right": 0, "bottom": 0}
+
+
+def run_tool(command: list[str]) -> subprocess.CompletedProcess:
+    """Run a desktop tool with its output captured, never raising.
+
+    A tool that is missing, can't be started, or runs past
+    COMMAND_TIMEOUT_SECONDS is reported as a failed run (return code
+    NOT_RUN_RETURNCODE or TIMED_OUT_RETURNCODE, with the reason in stderr),
+    so every caller handles it the same way as the tool failing.
+    """
+    try:
+        return subprocess.run(
+            command, capture_output=True, text=True,
+            timeout=COMMAND_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        logger.warning("%s did not finish within %d seconds", command[0],
+                       COMMAND_TIMEOUT_SECONDS)
+        return subprocess.CompletedProcess(
+            command, TIMED_OUT_RETURNCODE, "",
+            f"timed out after {COMMAND_TIMEOUT_SECONDS}s")
+    except OSError as error:
+        return subprocess.CompletedProcess(
+            command, NOT_RUN_RETURNCODE, "", f"could not run: {error}")
 
 
 # --------------------------------------------------------------------------
 # Screen geometry (X11 tools; work via XWayland on Wayland sessions)
 # --------------------------------------------------------------------------
-@functools.lru_cache(maxsize=1)
-def get_screen_dpi() -> float:
-    """Best-effort physical DPI via xrandr's per-monitor mm dimensions.
-
-    Works via XWayland on a Wayland KDE session too. Falls back to the
-    common 96 DPI default if detection fails for any reason. Cached --
-    doesn't change within a single rotation, and each rotate.py invocation
-    is a fresh short-lived process anyway.
-    """
-    try:
-        result = subprocess.run(
-            ["xrandr", "--query"], capture_output=True, text=True, timeout=5)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return FALLBACK_DPI
-    if result.returncode != 0:
-        return FALLBACK_DPI
-    match = (
-        re.search(r"connected primary (\d+)x(\d+)\+\d+\+\d+.*?"
-                  r"(\d+)mm x (\d+)mm", result.stdout)
-        or re.search(r"connected (\d+)x(\d+)\+\d+\+\d+.*?"
-                     r"(\d+)mm x (\d+)mm", result.stdout)
-    )
-    if not match:
-        return FALLBACK_DPI
-    width_px, height_px, width_mm, height_mm = map(int, match.groups())
-    if width_mm <= 0 or height_mm <= 0:
-        return FALLBACK_DPI
-    horizontal_dpi = width_px / (width_mm / 25.4)
-    vertical_dpi = height_px / (height_mm / 25.4)
-    return (horizontal_dpi + vertical_dpi) / 2
-
-
 @dataclass(frozen=True)
 class Monitor:
     """One physical display and where it sits on the shared desktop.
@@ -73,6 +73,10 @@ class Monitor:
             its side reports its rotated size).
         height: Height in pixels.
         primary: Whether the desktop treats it as the primary display.
+        width_mm: Physical width in millimetres, 0 if unknown.
+        height_mm: Physical height in millimetres, 0 if unknown. The
+            physical size is extra information, not part of a monitor's
+            identity, so it is left out of comparisons.
     """
 
     name: str
@@ -81,6 +85,14 @@ class Monitor:
     width: int
     height: int
     primary: bool = False
+    width_mm: int = field(default=0, compare=False)
+    height_mm: int = field(default=0, compare=False)
+
+
+def primary_monitor(monitors: list[Monitor]) -> Monitor | None:
+    """The primary monitor, else the first one; None if there are none."""
+    return next((m for m in monitors if m.primary),
+                monitors[0] if monitors else None)
 
 
 # One line of `xrandr --listmonitors` looks like: index, a colon, optional
@@ -88,7 +100,8 @@ class Monitor:
 # height/mm, then signed x and y offsets (for example a primary 2560x1440
 # monitor at the origin, named HDMI-A-1).
 _XRANDR_MONITOR_LINE = re.compile(
-    r"^\s*\d+:\s+([+*]*)(\S+)\s+(\d+)/\d+x(\d+)/\d+([+-]\d+)([+-]\d+)")
+    r"^\s*\d+:\s+([+*]*)(\S+)\s+(\d+)/(\d+)x(\d+)/(\d+)"
+    r"([+-]\d+)([+-]\d+)")
 
 
 def parse_xrandr_monitors(listing: str) -> list[Monitor]:
@@ -101,10 +114,12 @@ def parse_xrandr_monitors(listing: str) -> list[Monitor]:
     for line in listing.splitlines():
         match = _XRANDR_MONITOR_LINE.match(line)
         if match:
-            flags, name, width, height, x, y = match.groups()
+            flags, name, width, width_mm, height, height_mm, x, y = (
+                match.groups())
             monitors.append(Monitor(
                 name=name, x=int(x), y=int(y), width=int(width),
-                height=int(height), primary="*" in flags))
+                height=int(height), primary="*" in flags,
+                width_mm=int(width_mm), height_mm=int(height_mm)))
     return sorted(monitors, key=lambda monitor: (monitor.x, monitor.y))
 
 
@@ -114,15 +129,27 @@ def get_monitors_xrandr() -> list[Monitor]:
     Works on X11 sessions and, through XWayland, on Wayland ones.
     """
     ensure_display_env()
-    try:
-        result = subprocess.run(
-            ["xrandr", "--listmonitors"], capture_output=True, text=True,
-            timeout=XRANDR_TIMEOUT_SECONDS)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return []
+    result = run_tool(["xrandr", "--listmonitors"])
     if result.returncode != 0:
         return []
     return parse_xrandr_monitors(result.stdout)
+
+
+@functools.lru_cache(maxsize=1)
+def get_screen_dpi() -> float:
+    """Best-effort physical DPI of the primary monitor, via xrandr.
+
+    Works via XWayland on a Wayland KDE session too. Falls back to the
+    common 96 DPI default if the size in millimetres is unknown. Cached --
+    doesn't change within a single rotation, and each rotate.py invocation
+    is a fresh short-lived process anyway.
+    """
+    monitor = primary_monitor(get_monitors_xrandr())
+    if monitor is None or monitor.width_mm <= 0 or monitor.height_mm <= 0:
+        return FALLBACK_DPI
+    horizontal_dpi = monitor.width / (monitor.width_mm / 25.4)
+    vertical_dpi = monitor.height / (monitor.height_mm / 25.4)
+    return (horizontal_dpi + vertical_dpi) / 2
 
 
 def get_work_area() -> tuple[int, int, int, int] | None:
@@ -132,12 +159,7 @@ def get_work_area() -> tuple[int, int, int, int] | None:
     even on a Wayland KDE session, and natively under XFCE's X11. Returns
     None if xprop is missing, fails, or the output doesn't parse.
     """
-    try:
-        result = subprocess.run(
-            ["xprop", "-root", "_NET_WORKAREA"],
-            capture_output=True, text=True, timeout=5)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return None
+    result = run_tool(["xprop", "-root", "_NET_WORKAREA"])
     if result.returncode != 0:
         return None
     match = re.search(r"=\s*(-?\d+),\s*(-?\d+),\s*(\d+),\s*(\d+)",
@@ -156,12 +178,11 @@ def screen_insets(screen_size: tuple[int, int] | None) -> dict[str, int]:
     nonsensical -- e.g. a multi-monitor work area union wider than this one
     screen, which we'd rather ignore than risk a broken layout from.
     """
-    no_insets = {"left": 0, "top": 0, "right": 0, "bottom": 0}
     if not screen_size:
-        return no_insets
+        return dict(NO_INSETS)
     work_area = get_work_area()
     if not work_area:
-        return no_insets
+        return dict(NO_INSETS)
     work_x, work_y, work_width, work_height = work_area
     screen_width, screen_height = screen_size
     insets = {
@@ -174,7 +195,7 @@ def screen_insets(screen_size: tuple[int, int] | None) -> dict[str, int]:
             or insets["right"] > screen_width * MAX_INSET_FRACTION
             or insets["top"] > screen_height * MAX_INSET_FRACTION
             or insets["bottom"] > screen_height * MAX_INSET_FRACTION):
-        return no_insets
+        return dict(NO_INSETS)
     return insets
 
 
@@ -210,12 +231,10 @@ def ensure_display_env() -> None:
 def _run_plasma_script(script: str) -> subprocess.CompletedProcess:
     """Run a Plasma desktop-scripting `script` in the running plasmashell."""
     ensure_dbus_env()
-    return subprocess.run(
+    return run_tool(
         ["dbus-send", "--session", "--print-reply",
          "--dest=org.kde.plasmashell", "/PlasmaShell",
-         "org.kde.PlasmaShell.evaluateScript", f"string:{script}"],
-        capture_output=True, text=True,
-    )
+         "org.kde.PlasmaShell.evaluateScript", f"string:{script}"])
 
 
 def get_screen_size_kde() -> tuple[int, int] | None:
@@ -228,6 +247,15 @@ def get_screen_size_kde() -> tuple[int, int] | None:
     return (int(match.group(1)), int(match.group(2))) if match else None
 
 
+def file_uri(path: Path | str) -> str:
+    """A file:// URI for an absolute `path`, percent-encoded.
+
+    A space, '#' or '%' in the path (say, in the home directory's name)
+    would otherwise be read as part of URI syntax and point elsewhere.
+    """
+    return Path(path).as_uri()
+
+
 def set_monitor_wallpapers_kde(images: Mapping[str, Path | str]) -> bool:
     """Set a wallpaper per monitor, leaving other monitors untouched.
 
@@ -235,7 +263,7 @@ def set_monitor_wallpapers_kde(images: Mapping[str, Path | str]) -> bool:
     resolved to Plasma's own screen, and only that screen's desktop is
     changed. Returns True only if every named monitor was found and set.
     """
-    uris = {name: f"file://{path}" for name, path in images.items()}
+    uris = {name: file_uri(path) for name, path in images.items()}
     # Same plugin toggle as set_wallpaper_kde, which explains why it's needed.
     script = f'''
 var images = {json.dumps(uris)};
@@ -331,7 +359,7 @@ for (i = 0; i < allDesktops.length; i++) {{
     d.wallpaperPlugin = "org.kde.color";
     d.wallpaperPlugin = "org.kde.image";
     d.currentConfigGroup = Array("Wallpaper", "org.kde.image", "General");
-    d.writeConfig("Image", {json.dumps(f"file://{image_path}")});
+    d.writeConfig("Image", {json.dumps(file_uri(image_path))});
     d.writeConfig("FillMode", 1);
 }}
 '''
@@ -350,16 +378,12 @@ for (i = 0; i < allDesktops.length; i++) {{
 # XFCE
 # --------------------------------------------------------------------------
 def get_screen_size_xfce() -> tuple[int, int] | None:
-    """Primary screen size as (width, height) via xrandr, or None."""
-    result = subprocess.run(
-        ["xrandr", "--query"], capture_output=True, text=True)
-    if result.returncode != 0:
-        return None
-    # Prefer the monitor xrandr marks "primary"; fall back to the first
-    # connected+active one otherwise (e.g. "eDP-1 connected 1920x1080+0+0").
-    match = (re.search(r"connected primary (\d+)x(\d+)\+", result.stdout)
-             or re.search(r"connected (\d+)x(\d+)\+", result.stdout))
-    return (int(match.group(1)), int(match.group(2))) if match else None
+    """Primary screen size as (width, height) via xrandr, or None.
+
+    The monitor xrandr marks primary, else the leftmost one.
+    """
+    monitor = primary_monitor(get_monitors_xrandr())
+    return (monitor.width, monitor.height) if monitor else None
 
 
 def _xfce_image_properties() -> list[str] | None:
@@ -370,9 +394,7 @@ def _xfce_image_properties() -> list[str] | None:
     """
     ensure_dbus_env()
     ensure_display_env()
-    list_result = subprocess.run(
-        ["xfconf-query", "-c", "xfce4-desktop", "-l"],
-        capture_output=True, text=True)
+    list_result = run_tool(["xfconf-query", "-c", "xfce4-desktop", "-l"])
     if list_result.returncode != 0:
         logger.error("xfconf-query -l failed: %s",
                      list_result.stderr.strip())
@@ -397,11 +419,9 @@ def _xfce_apply(assignments: dict[str, Path | str]) -> bool:
     for image_property, image_path in assignments.items():
         # --create so a monitor xfdesktop hasn't stored settings for yet
         # (e.g. a second screen never configured in Desktop Settings) works.
-        result = subprocess.run(
+        result = run_tool(
             ["xfconf-query", "-c", "xfce4-desktop", "-p", image_property,
-             "--create", "-t", "string", "-s", str(image_path)],
-            capture_output=True, text=True,
-        )
+             "--create", "-t", "string", "-s", str(image_path)])
         if result.returncode != 0:
             logger.error("Failed to set %s: %s",
                          image_property, result.stderr.strip())
@@ -410,12 +430,10 @@ def _xfce_apply(assignments: dict[str, Path | str]) -> bool:
         # (5 = "Zoomed" crops to fill, which is what was clipping portraits)
         style_property = (
             image_property[:-len("last-image")] + "image-style")
-        subprocess.run(
+        run_tool(
             ["xfconf-query", "-c", "xfce4-desktop", "-p", style_property,
-             "--create", "-t", "int", "-s", "4"],
-            capture_output=True, text=True,
-        )
-    subprocess.run(["xfdesktop", "--reload"], capture_output=True, text=True)
+             "--create", "-t", "int", "-s", "4"])
+    run_tool(["xfdesktop", "--reload"])
     return all_set
 
 
@@ -526,10 +544,7 @@ BACKENDS = [
 
 
 def _process_running(name: str) -> bool:
-    result = subprocess.run(
-        ["pgrep", "-x", name],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return result.returncode == 0
+    return run_tool(["pgrep", "-x", name]).returncode == 0
 
 
 def current_backend() -> DesktopBackend | None:

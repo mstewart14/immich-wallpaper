@@ -8,6 +8,7 @@ import re
 import stat
 import subprocess
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -246,6 +247,26 @@ class DecodingUntrustedImagesTests(unittest.TestCase):
                 [{"id": "b", "originalFileName": "b.png"}], (1920, 1080))
         self.assertEqual(set(settings.IMAGES_DIR.iterdir()), before)
 
+    def test_rare_formats_are_not_decoded(self):
+        # PCX: one of Pillow's rarer decoders, not a photo format.
+        from PIL import Image, UnidentifiedImageError
+        buffer = io.BytesIO()
+        Image.new("RGB", (8, 8)).save(buffer, "PCX")
+        with self.assertRaises(UnidentifiedImageError):
+            compose.load_oriented(buffer.getvalue())
+        self.assertIsNone(rotate._compose_single(
+            buffer.getvalue(), {}, {"originalFileName": "x.pcx"}, (100, 100),
+            False, False))
+
+    def test_every_allowed_photo_format_still_decodes(self):
+        from PIL import Image
+        for name in ("JPEG", "PNG", "WEBP", "GIF", "BMP", "TIFF"):
+            with self.subTest(format=name):
+                buffer = io.BytesIO()
+                Image.new("RGB", (8, 6)).save(buffer, name)
+                self.assertEqual(
+                    compose.load_oriented(buffer.getvalue()).size, (8, 6))
+
     def test_ordinary_photos_still_decode(self):
         from PIL import Image
         buffer = io.BytesIO()
@@ -268,14 +289,21 @@ class KdeScriptInjectionTests(unittest.TestCase):
         return scripts[0]
 
     def test_a_path_cannot_break_out_of_the_script_string(self):
-        hostile = '/home/u/x"); evil(); ("\\\n '
+        hostile = '/home/u/x"); evil(); ("\\\n\u2028'
         script = self.run_setter(hostile)
         match = re.search(r'writeConfig\("Image", (.*)\);', script)
         self.assertIsNotNone(match)
-        # The argument is one valid JSON string that decodes to the path.
-        self.assertEqual(json.loads(match.group(1)), "file://" + hostile)
-        self.assertNotIn(" ", script)
-        self.assertEqual(script.count("evil();"), 1)  # only inside the string
+        # The argument is one valid JSON string holding the path as a
+        # percent-encoded file URI, so nothing in it can end the string.
+        uri = json.loads(match.group(1))
+        self.assertEqual(uri, Path(hostile).as_uri())
+        self.assertEqual(urllib.parse.unquote(uri), "file://" + hostile)
+        self.assertNotIn("\u2028", script)
+        self.assertNotIn("evil()", script)
+
+    def test_paths_become_percent_encoded_file_uris(self):
+        script = self.run_setter("/home/A B/#1 100%.jpg")
+        self.assertIn('"file:///home/A%20B/%231%20100%25.jpg"', script)
 
     def test_per_monitor_setter_escapes_names_and_paths_too(self):
         scripts = []
@@ -286,7 +314,7 @@ class KdeScriptInjectionTests(unittest.TestCase):
             desktops.set_monitor_wallpapers_kde({'A"); evil(); ("': '/x"y'})
         mapping = json.loads(re.search(
             r"var images = (\{.*?\});", scripts[0]).group(1))
-        self.assertEqual(mapping, {'A"); evil(); ("': 'file:///x"y'})
+        self.assertEqual(mapping, {'A"); evil(); ("': 'file:///x%22y'})
 
 
 if __name__ == "__main__":

@@ -31,9 +31,6 @@ PEOPLE_PAGE_SIZE = 250
 MAX_PEOPLE_PAGES = 40
 THUMBNAIL_MAX_BYTES = 5 * 1024 * 1024
 
-PERSON_MATCH_MODES = ("any", "all", "both")
-MULTI_MONITOR_MODES = ("same", "different", "span")
-PHOTOS_PER_SCREEN_RANGE = (1, 6)
 WHOLE_NUMBER_KEYS = ("interval_minutes", "keep_count")
 FLAG_KEYS = ("show_photo_info", "show_date_overlay")
 
@@ -119,7 +116,7 @@ def _apply_numbers(config: dict[str, Any], body: dict[str, Any]) -> None:
                 raise SettingsError(
                     f"{key} must be a whole number") from error
     if "max_photos_per_screen" in body:
-        low, high = PHOTOS_PER_SCREEN_RANGE
+        low, high = settings.PHOTOS_PER_SCREEN_RANGE
         try:
             config["max_photos_per_screen"] = min(
                 high, max(low, int(body["max_photos_per_screen"])))
@@ -141,8 +138,9 @@ def apply_settings(config: dict[str, Any], body: dict[str, Any]) -> None:
             config[key] = _clean_selection(body[key])
     if isinstance(body.get("monitors"), list):
         config["monitors"] = _clean_monitor_names(body["monitors"])
-    for key, allowed in (("person_match", PERSON_MATCH_MODES),
-                         ("multi_monitor_mode", MULTI_MONITOR_MODES)):
+    for key, allowed in (
+            ("person_match", settings.PERSON_MATCH_MODES),
+            ("multi_monitor_mode", settings.MULTI_MONITOR_MODES)):
         if body.get(key) in allowed:
             config[key] = body[key]
     for key in FLAG_KEYS:

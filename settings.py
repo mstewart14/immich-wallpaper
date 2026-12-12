@@ -38,6 +38,14 @@ CONFIG_UI_PORT = 8877
 PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
 
+# Allowed values of the choice settings, shared by rotation and every
+# settings front-end so they can't disagree.
+PERSON_MATCH_MODES = ("any", "all", "both")
+MULTI_MONITOR_MODES = ("same", "different", "span")
+# Fewest and most photos the "most photos per screen" setting allows (on one
+# screen, or across a whole spanned picture).
+PHOTOS_PER_SCREEN_RANGE = (1, 6)
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "immich_url": "",
     "api_key": "",

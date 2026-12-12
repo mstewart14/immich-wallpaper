@@ -22,6 +22,17 @@ PAIR_GAP_PX = 6
 # larger than any consumer camera produces.
 MAX_DECODE_PIXELS = 100_000_000
 
+# The only image formats Pillow may decode. Photos come from a remote
+# server, and most of Pillow's security fixes land in its rarer decoders
+# (PSD, McIdas, PCX, ...), which a photo library has no use for. A format
+# left out isn't decoded here; its original file goes to the desktop as-is,
+# just as HEIC does without a plugin. "HEIF" applies only when the
+# pillow-heif plugin is installed; names Pillow doesn't have are dropped
+# before asking it (it raises KeyError for them).
+# Phones' multi-picture JPEGs (MPO) are opened by the JPEG decoder.
+ALLOWED_FORMATS = ("JPEG", "PNG", "WEBP", "GIF", "BMP", "TIFF", "AVIF",
+                   "HEIF")
+
 # Distance kept clear of every screen edge, on top of any taskbar/panel.
 EDGE_MARGIN_INCHES = 0.5
 
@@ -42,7 +53,8 @@ _FONT_CANDIDATES = [
 def load_oriented(data: bytes):
     """Decode image `data` to an upright RGB PIL image.
 
-    EXIF rotation is applied.
+    EXIF rotation is applied. Only ALLOWED_FORMATS are decoded; any other
+    raises PIL.UnidentifiedImageError, like a format Pillow doesn't know.
     """
     import warnings
 
@@ -53,7 +65,13 @@ def load_oriented(data: bytes):
     Image.MAX_IMAGE_PIXELS = MAX_DECODE_PIXELS
     with warnings.catch_warnings():
         warnings.simplefilter("error", Image.DecompressionBombWarning)
-        image = Image.open(BytesIO(data))
+        Image.init()
+        formats = [name for name in ALLOWED_FORMATS if name in Image.OPEN]
+        try:
+            image = Image.open(BytesIO(data), formats=formats)
+        except TypeError:
+            # Pillow before 8.0 has no `formats`; it can only open as-is.
+            image = Image.open(BytesIO(data))
         image = ImageOps.exif_transpose(image)
         return image.convert("RGB")
 

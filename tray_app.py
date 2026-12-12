@@ -13,6 +13,7 @@ protocol natively.
 """
 from __future__ import annotations
 
+import contextlib
 import http.client
 import logging
 import shutil
@@ -50,6 +51,7 @@ SCREEN_COLOR_GREYED = (150, 150, 150, 255)
 # rotation is due (rotate.py applies the configured interval itself).
 POLL_INTERVAL_SECONDS = 20
 ROTATE_TIMEOUT_SECONDS = 120
+NOTIFY_TIMEOUT_SECONDS = 10
 # Linux has a native settings window; other platforms use the web page.
 NATIVE_SETTINGS = sys.platform.startswith("linux")
 CONFIG_UI_URL = f"http://127.0.0.1:{settings.CONFIG_UI_PORT}/"
@@ -263,7 +265,10 @@ def notify(icon, message: str, title: str = "Immich Wallpaper") -> None:
         # support notifications; fall back to notify-send below.
         logger.debug("icon.notify failed", exc_info=True)
     if shutil.which("notify-send"):
-        subprocess.run(["notify-send", title, message], capture_output=True)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            subprocess.run(["notify-send", title, message],
+                           capture_output=True,
+                           timeout=NOTIFY_TIMEOUT_SECONDS)
 
 
 # --------------------------------------------------------------------------
@@ -278,7 +283,8 @@ def refresh_icon(icon) -> None:
 def _run_dialog(command: list[str]) -> str | None:
     """Run a file-dialog `command`; return the chosen path.
 
-    Returns None if the dialog was cancelled.
+    Returns None if the dialog was cancelled. There is no timeout: the
+    dialog waits for the user, and it runs on its own thread.
     """
     result = subprocess.run(command, capture_output=True, text=True)
     chosen = result.stdout.strip()
@@ -327,9 +333,10 @@ def action_save_copy(icon, item) -> None:
 
 
 def _refresh_worker(icon) -> None:
-    subprocess.run(
-        [sys.executable, str(HERE / "rotate.py"), "--once"],
-        capture_output=True)
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        subprocess.run(
+            [sys.executable, str(HERE / "rotate.py"), "--once"],
+            capture_output=True, timeout=ROTATE_TIMEOUT_SECONDS)
     refresh_icon(icon)
     state = settings.load_state()
     if state.get("last_error"):

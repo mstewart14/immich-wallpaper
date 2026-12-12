@@ -235,6 +235,82 @@ class XfceSetterTests(unittest.TestCase):
         self.assertFalse(ok)
 
 
+class ToolRunnerTests(unittest.TestCase):
+    def test_a_hung_or_missing_tool_is_a_failed_run_not_an_exception(self):
+        for error, code in (
+                (subprocess.TimeoutExpired("x", 15),
+                 desktops.TIMED_OUT_RETURNCODE),
+                (FileNotFoundError("xfconf-query"),
+                 desktops.NOT_RUN_RETURNCODE)):
+            with self.subTest(error=type(error).__name__), \
+                    mock.patch.object(desktops.subprocess, "run",
+                                      side_effect=error):
+                self.assertEqual(desktops.run_tool(["x"]).returncode, code)
+                self.assertFalse(desktops.set_wallpaper_xfce("/x.jpg"))
+                self.assertFalse(desktops.set_wallpaper_kde("/x.jpg"))
+                self.assertFalse(desktops._process_running("x"))
+
+    def test_every_tool_call_has_a_timeout(self):
+        seen = []
+
+        def fake(command, **kwargs):
+            seen.append(kwargs.get("timeout"))
+            return completed("", 1)
+
+        with mock.patch.object(desktops.subprocess, "run", fake):
+            desktops.get_monitors_xrandr()
+            desktops.get_work_area()
+            desktops.set_wallpaper_kde("/x.jpg")
+            desktops.set_wallpaper_xfce("/x.jpg")
+            desktops._process_running("x")
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {desktops.COMMAND_TIMEOUT_SECONDS})
+
+
+class ScreenGeometryTests(unittest.TestCase):
+    LISTING = (" 0: +HDMI-A-2 1920/508x1080/286+0+0  HDMI-A-2\n"
+               " 1: +*DP-1 2560/597x1440/336+1920+0  DP-1\n")
+
+    def setUp(self):
+        desktops.get_screen_dpi.cache_clear()
+        self.addCleanup(desktops.get_screen_dpi.cache_clear)
+
+    def xrandr(self, listing):
+        return mock.patch.object(desktops.subprocess, "run",
+                                 return_value=completed(listing))
+
+    def test_physical_size_is_parsed_but_not_part_of_identity(self):
+        monitor = parse_xrandr_monitors(self.LISTING)[1]
+        self.assertEqual((monitor.width_mm, monitor.height_mm), (597, 336))
+        self.assertEqual(monitor, Monitor("DP-1", 1920, 0, 2560, 1440, True))
+
+    def test_xfce_screen_size_is_the_primary_monitors(self):
+        with self.xrandr(self.LISTING):
+            self.assertEqual(desktops.get_screen_size_xfce(), (2560, 1440))
+        with self.xrandr(" 0: +A 1280/1x1024/1+0+0  A\n"):
+            self.assertEqual(desktops.get_screen_size_xfce(), (1280, 1024))
+        with self.xrandr(""):
+            self.assertIsNone(desktops.get_screen_size_xfce())
+
+    def test_dpi_comes_from_the_primary_monitors_physical_size(self):
+        with self.xrandr(self.LISTING):
+            self.assertAlmostEqual(desktops.get_screen_dpi(), 108.89, places=2)
+
+    def test_unknown_physical_size_falls_back_to_96_dpi(self):
+        for listing in ("", " 0: +*A 1920/0x1080/0+0+0  A\n"):
+            desktops.get_screen_dpi.cache_clear()
+            with self.subTest(listing=listing), self.xrandr(listing):
+                self.assertEqual(desktops.get_screen_dpi(),
+                                 desktops.FALLBACK_DPI)
+
+    def test_primary_monitor(self):
+        monitors = parse_xrandr_monitors(self.LISTING)
+        self.assertEqual(desktops.primary_monitor(monitors).name, "DP-1")
+        self.assertEqual(desktops.primary_monitor(monitors[:1]).name,
+                         "HDMI-A-2")
+        self.assertIsNone(desktops.primary_monitor([]))
+
+
 class KdeSetterTests(unittest.TestCase):
     def test_result_parsing(self):
         cases = (('string "applied|HDMI-A-1|end"', {"HDMI-A-1": "/1"}, True),

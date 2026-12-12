@@ -402,7 +402,8 @@ class SettingsPanel(Gtk.Box):
         page.pack_start(self.multi_box, False, False, 0)
 
         page.pack_start(_label("Most photos on one screen"), False, False, 0)
-        self.photos_spin = Gtk.SpinButton.new_with_range(1, 6, 1)
+        self.photos_spin = Gtk.SpinButton.new_with_range(
+            *settings.PHOTOS_PER_SCREEN_RANGE, 1)
         page.pack_start(self.photos_spin, False, False, 0)
         page.pack_start(_label(
             "1 never pairs photos. 2 puts two portraits side by side on a "

@@ -77,15 +77,6 @@ RANDOM_BATCH_SIZE = 12
 EXTRA_BATCH_PER_MONITOR = 6
 MAX_BATCH_SIZE = 30
 
-MULTI_MONITOR_MODES = ("same", "different", "span")
-# Most photos the "most photos" setting can allow (on one screen, or across
-# a whole spanned picture).
-MAX_PHOTOS_PER_SCREEN_LIMIT = 6
-
-# Multi-monitor images don't try to keep clear of a taskbar: the desktop
-# only reports one work area for all screens, so there is nothing reliable
-# to measure per monitor. The base edge margin still applies.
-_NO_INSETS = {"left": 0, "top": 0, "right": 0, "bottom": 0}
 
 JPEG_QUALITY = 92
 
@@ -564,6 +555,10 @@ def _render_screen(
 ):
     """Draw one screen's photos at that monitor's own size.
 
+    Multi-monitor images don't try to keep clear of a taskbar: the desktop
+    only reports one work area for all screens, so there is nothing
+    reliable to measure per monitor. The base edge margin still applies.
+
     Returns the canvas, or None if a single photo can't be decoded (the
     caller then keeps its original file).
     """
@@ -574,18 +569,19 @@ def _render_screen(
         for asset, place in zip(assets, placements):
             if show_info:
                 _draw_photo_caption(canvas, config, asset, place.x,
-                                    place.x + place.width, "left", _NO_INSETS)
+                                    place.x + place.width, "left",
+                                    desktops.NO_INSETS)
         if show_date:
             compose.draw_date_overlay(canvas)
         return canvas
     if len(assets) == 2:
         return _compose_pair_wallpaper(
             config, assets, size, show_info, show_date, download=download,
-            insets=_NO_INSETS)
+            insets=desktops.NO_INSETS)
     data, _ = download(assets[0])
     return _compose_single(
         data, config, assets[0], size, show_info, show_date,
-        insets=_NO_INSETS)
+        insets=desktops.NO_INSETS)
 
 
 def _render_span(
@@ -613,7 +609,8 @@ def _render_span(
     if show_info:
         for asset, place in zip(chosen, placements):
             _draw_photo_caption(canvas, config, asset, place.x,
-                                place.x + place.width, "left", _NO_INSETS)
+                                place.x + place.width, "left",
+                                desktops.NO_INSETS)
     if show_date:
         compose.draw_date_overlay(canvas, extra_x=strip.slots[0].x)
     slices = {
@@ -665,7 +662,7 @@ def build_multi_entry(
     show_info = bool(config.get("show_photo_info"))
     show_date = bool(config.get("show_date_overlay"))
     download = _caching_downloader(config)
-    primary = next((m for m in monitors if m.primary), monitors[0])
+    primary = desktops.primary_monitor(monitors) or monitors[0]
     several = len(monitors) > 1
     files: dict[str, Path] = {}
     used: list[dict] = []
@@ -777,13 +774,14 @@ def _screen_options(config: dict) -> tuple[int, str]:
     Invalid values fall back to the defaults instead of failing a rotation.
     """
     try:
-        max_photos = max(1, min(
-            MAX_PHOTOS_PER_SCREEN_LIMIT,
-            int(_config_value(config, "max_photos_per_screen"))))
+        low, high = settings.PHOTOS_PER_SCREEN_RANGE
+        max_photos = max(low, min(
+            high, int(_config_value(config, "max_photos_per_screen"))))
     except (TypeError, ValueError):
         max_photos = settings.DEFAULT_CONFIG["max_photos_per_screen"]
     mode = _config_value(config, "multi_monitor_mode")
-    return max_photos, mode if mode in MULTI_MONITOR_MODES else "same"
+    return max_photos, (mode if mode in settings.MULTI_MONITOR_MODES
+                        else "same")
 
 
 def _build_rotation_entry(config: dict) -> dict[str, Any] | None:
