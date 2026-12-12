@@ -1,4 +1,6 @@
 """Tests for building wallpaper images, and for the history that holds them."""
+from __future__ import annotations
+
 import os
 import tempfile
 import unittest

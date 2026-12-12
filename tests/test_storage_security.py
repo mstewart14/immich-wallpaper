@@ -1,5 +1,6 @@
 """Tests for private storage and for handling untrusted server data."""
 import contextlib
+import inspect
 import io
 import json
 import logging
@@ -250,6 +251,8 @@ class DecodingUntrustedImagesTests(unittest.TestCase):
     def test_rare_formats_are_not_decoded(self):
         # PCX: one of Pillow's rarer decoders, not a photo format.
         from PIL import Image, UnidentifiedImageError
+        if "formats" not in inspect.signature(Image.open).parameters:
+            self.skipTest("Pillow before 8.0 can't limit formats")
         buffer = io.BytesIO()
         Image.new("RGB", (8, 8)).save(buffer, "PCX")
         with self.assertRaises(UnidentifiedImageError):
